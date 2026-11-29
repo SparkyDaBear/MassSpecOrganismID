@@ -22,7 +22,39 @@ from pmc_client import PMCClient
 EXIT_NO_RAW_FILES = 42
 PRIDE_GLOBUS_COLLECTION = "47772002-3e5b-4fd3-b97c-18cee38d6df2"
 FETCH_INVENTORY_FILENAME = "fetch_inventory.json"
+
+
+def _resolve_ca_bundle() -> Optional[str]:
+    """Some conda-provided aria2c/wget builds ship an outdated CA bundle that
+    rejects otherwise-valid chains (e.g. ftp.pride.ebi.ac.uk). Prefer certifi's
+    up-to-date bundle when available."""
+    try:
+        import certifi
+        return certifi.where()
+    except ImportError:
+        return None
 ###################################################################################################################################################
+def _pride_get(session, url, *, headers, timeout, description, params=None):
+    """Retry transient PRIDE API failures without hiding a final error."""
+    for attempt in range(3):
+        try:
+            response = session.get(url, headers=headers, params=params, timeout=timeout)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if attempt == 2:
+                raise RuntimeError(f"Failed to fetch {description}: {exc}") from exc
+            print(f"WARNING: Failed to fetch {description}: {exc}; retrying", file=sys.stderr)
+        else:
+            if response.ok:
+                return response
+            if response.status_code not in (429, 500, 502, 503, 504) or attempt == 2:
+                raise RuntimeError(
+                    f"Failed to fetch {description}: {response.status_code} {response.text[:300]}"
+                )
+            print(f"WARNING: Failed to fetch {description}: HTTP {response.status_code}; retrying",
+                  file=sys.stderr)
+        time.sleep(2 ** attempt)
+
+
 def fetch_pride_project_and_files(pxd: str, page_size: int = 200, timeout: int = 20, max_pages: Optional[int] = 100, session: Optional[requests.Session] = None) -> Dict[str, Any]:
     """
     Fetch PRIDE project metadata and all file records for a given PXD.
@@ -44,11 +76,7 @@ def fetch_pride_project_and_files(pxd: str, page_size: int = 200, timeout: int =
     base = f"https://www.ebi.ac.uk/pride/ws/archive/v3/projects/{pxd}"
 
     # 1) Project metadata
-    proj_resp = sess.get(base, headers=headers, timeout=timeout)
-    if not proj_resp.ok:
-        raise RuntimeError(
-            f"Failed to fetch project {pxd}: {proj_resp.status_code} {proj_resp.text[:300]}"
-        )
+    proj_resp = _pride_get(sess, base, headers=headers, timeout=timeout, description=f"project {pxd}")
     project_json = proj_resp.json()
 
     # 2) Files (paginated)
@@ -58,12 +86,8 @@ def fetch_pride_project_and_files(pxd: str, page_size: int = 200, timeout: int =
 
     while True:
         params = {"pageSize": page_size, "page": page_num}
-        files_resp = sess.get(files_endpoint, headers=headers, params=params, timeout=timeout)
-        if not files_resp.ok:
-            raise RuntimeError(
-                f"Failed to fetch files page {page_num} for {pxd}: "
-                f"{files_resp.status_code} {files_resp.text[:300]}"
-            )
+        files_resp = _pride_get(sess, files_endpoint, headers=headers, timeout=timeout,
+                                params=params, description=f"files page {page_num} for {pxd}")
         data = files_resp.json()
         # print(data)
         file_data.extend(data)
@@ -80,6 +104,10 @@ def fetch_pride_project_and_files(pxd: str, page_size: int = 200, timeout: int =
 ###################################################################################################################################################
 
 ###################################################################################################################################################
+DOWNLOAD_ATTEMPTS_PER_URL = 6
+DOWNLOAD_CLIENT_MAX_TRIES = 10
+
+
 def download_ftp_file_aria2c(url, outfile, threads=4):
     """
     Download using aria2c with multiple threads for parallel segment downloads.
@@ -92,7 +120,7 @@ def download_ftp_file_aria2c(url, outfile, threads=4):
 
     last_err = None
     for candidate in candidates:
-        for attempt in range(6):
+        for attempt in range(DOWNLOAD_ATTEMPTS_PER_URL):
             try:
                 print(f"Downloading (aria2c, {threads} threads, attempt {attempt+1}) {candidate} -> {outfile}")
                 result = _aria2c(candidate, outfile, threads)
@@ -101,8 +129,10 @@ def download_ftp_file_aria2c(url, outfile, threads=4):
             except subprocess.CalledProcessError as e:
                 last_err = e
                 rc = e.returncode
-                # Retry on network/server errors
-                if rc in (3, 5, 7, 9):  # aria2c error codes for network issues
+                # Retry on network/server errors. rc=1 ("unknown error") and rc=2 (timeout)
+                # commonly show up as transient "protocol error"/socket failures under
+                # concurrent load, not fatal/permanent conditions, so treat them as retryable too.
+                if rc in (1, 2, 3, 5, 7, 9):
                     sleep_s = 5 * (2 ** attempt)
                     print(f"aria2c failed (rc={rc}). Retrying in {sleep_s}s...\nSTDERR:\n{e.stderr}")
                     time.sleep(sleep_s)
@@ -127,7 +157,7 @@ def download_ftp_file_wget(url, outfile):
 
     last_err = None
     for candidate in candidates:
-        for attempt in range(6):  # 6 attempts per candidate
+        for attempt in range(DOWNLOAD_ATTEMPTS_PER_URL):
             try:
                 print(f"Downloading (attempt {attempt+1}) {candidate} -> {outfile}")
                 result = _wget(candidate, outfile)
@@ -171,13 +201,16 @@ def _aria2c(url: str, outfile_path: str, threads: int = 4):
         "-j", "1",          # download one file at a time
         "-c",               # continue downloads
         "--file-allocation=none",
-        "--max-tries=10",
+        f"--max-tries={DOWNLOAD_CLIENT_MAX_TRIES}",
         "--retry-wait=5",
         "--timeout=600",          # 10 minutes (aria2c max allowed), relies on -c to resume if interrupted
         "-d", out_dir,      # output directory
         "-o", out_file,     # output filename
-        url,
     ]
+    ca_bundle = _resolve_ca_bundle()
+    if ca_bundle:
+        cmd.append(f"--ca-certificate={ca_bundle}")
+    cmd.append(url)
     print("Running command:", " ".join(cmd))
     return subprocess.run(cmd, check=True, capture_output=True, text=True)
 
@@ -185,14 +218,17 @@ def _wget(url: str, outfile_path: str):
     # Quiet-ish but resilient; keeps partials (-c)
     cmd = [
         "wget", "-c",
-        "--tries=10",
+        f"--tries={DOWNLOAD_CLIENT_MAX_TRIES}",
         "--retry-connrefused",
         "--waitretry=5",
         "--read-timeout=1800",  # 30 minutes read timeout (accommodates slow networks)
         "--timeout=300",       # 5 minutes per connection attempt
         "-O", outfile_path,
-        url,
     ]
+    ca_bundle = _resolve_ca_bundle()
+    if ca_bundle:
+        cmd.append(f"--ca-certificate={ca_bundle}")
+    cmd.append(url)
     print("Running command:", " ".join(cmd))
     return subprocess.run(cmd, check=True, capture_output=True, text=True)
 
@@ -217,11 +253,36 @@ def select_raw_file_records(files_info: List[Dict[str, Any]], max_raw_files: Opt
             print(f"Skipping .raw file without a PRIDE FTP location: {file_name}")
             continue
 
-        selected.append({"file_name": file_name, "ftp_url": ftp_url})
+        selected.append({
+            "file_name": file_name,
+            "ftp_url": ftp_url,
+            "file_size_bytes": file_record.get("fileSizeBytes"),
+        })
         seen.add(file_name)
         if max_raw_files and len(selected) >= max_raw_files:
             break
     return selected
+
+
+def verify_download_size(file_path: str, expected_size_bytes: Optional[int]) -> tuple:
+    """
+    Compare a downloaded file's size against the size PRIDE reported for it.
+
+    Returns (is_valid: bool, reason: str or None). If PRIDE did not report a
+    size, the check is skipped (treated as valid) since there is nothing to
+    compare against.
+    """
+    if not expected_size_bytes:
+        return True, None
+    if not os.path.exists(file_path):
+        return False, f"File does not exist: {file_path}"
+    actual_size_bytes = os.path.getsize(file_path)
+    if actual_size_bytes != expected_size_bytes:
+        return False, (
+            f"Size mismatch: downloaded {actual_size_bytes} bytes, "
+            f"PRIDE reported {expected_size_bytes} bytes"
+        )
+    return True, None
 
 
 def raw_file_stem(file_name: str) -> str:
@@ -268,6 +329,10 @@ def write_fetch_inventory(
         "complete": False,
         "selected_raw_files": [file_record["file_name"] for file_record in selected_files],
         "expected_mzml_stems": [raw_file_stem(file_record["file_name"]) for file_record in selected_files],
+        "expected_file_sizes": {
+            file_record["file_name"]: file_record.get("file_size_bytes")
+            for file_record in selected_files
+        },
     }
     inventory_path = os.path.join(pxd_dir, FETCH_INVENTORY_FILENAME)
     with open(inventory_path, "w", encoding="utf-8") as handle:
@@ -879,14 +944,8 @@ def run_runAssessor(output_dir="raw_data", central_mzml_dir=None, pxd=None, forc
             with open(metadata_path, 'w') as f:
                 json.dump({}, f)
         else:
-            runassessor_script = os.path.normpath(
-                os.path.join(script_dir, "..", "submodules", "runassessor", "src", "runassessor.py")
-            )
-            if not os.path.exists(runassessor_script):
-                raise FileNotFoundError(f"RunAssessor script not found: {runassessor_script}")
-
             cmd = [
-                sys.executable, runassessor_script,
+                sys.executable, "-m", "runassessor.runassessor",
                 "--verbose",
                 "--n_threads", str(n_threads),
                 "--metadata_filepath", metadata_path,
@@ -896,9 +955,19 @@ def run_runAssessor(output_dir="raw_data", central_mzml_dir=None, pxd=None, forc
             result = subprocess.run(cmd, capture_output=True, text=True)
             print(result.stdout)
             if result.returncode != 0:
+                # RunAssessor failing is not fatal: the raw files were already
+                # downloaded/converted successfully, so fall back to an empty
+                # study_metadata.json and let determine_acquisition_params use
+                # its other evidence sources (LLM metadata, PRIDE metadata).
                 print(result.stderr)
-                raise RuntimeError(f"RunAssessor failed with exit code {result.returncode}")
-            print(f"✓ RunAssessor wrote {metadata_path}")
+                print(
+                    f"WARNING: RunAssessor failed with exit code {result.returncode}; "
+                    f"continuing without runAssessor metadata for {pxd}"
+                )
+                with open(metadata_path, 'w') as f:
+                    json.dump({}, f)
+            else:
+                print(f"✓ RunAssessor wrote {metadata_path}")
 
     # Decide DIA vs DDA (and labeling) from runAssessor + PRIDE evidence.
     detected_params_path = os.path.join(output_dir, "detected_params.json")
@@ -1137,6 +1206,30 @@ def processes_pxds(
                         download_failed = True
                         break
 
+                # Catch truncated/corrupt downloads (e.g. interrupted transfers) before
+                # they reach the converter, by checking against the PRIDE-reported size.
+                is_size_valid, size_reason = verify_download_size(
+                    outfile_path, selected_file.get("file_size_bytes")
+                )
+                if not is_size_valid:
+                    error_msg = f"Downloaded file failed size verification for {file_name}: {size_reason}"
+                    print(f"WARNING: {error_msg}")
+                    if logger:
+                        logger.process_error("fetch", error_msg, is_fatal=False, details={
+                            "pxd": pxd,
+                            "file_name": file_name,
+                            "ftp_url": ftp_url,
+                            "expected_size_bytes": selected_file.get("file_size_bytes"),
+                        })
+                    if os.path.exists(outfile_path):
+                        os.remove(outfile_path)
+                    if attempt < max_conversion_retries:
+                        print(f"Retrying download for {file_name} after size-verification failure...")
+                        retained_raw = False
+                        continue
+                    download_failed = True
+                    break
+
                 mzml_path = convert_spectral_file_to_mzml(outfile_path)
                 if mzml_path and os.path.exists(mzml_path):
                     break
@@ -1296,7 +1389,9 @@ def main():
     parser.add_argument('--central_mzml_dir', default=None, help='Central directory for all mzML files (if not provided, uses current directory)')
     parser.add_argument('--download_dir', default='data/PRIDE_downloads', help='Directory to save downloaded projects (deprecated, use --central_mzml_dir)')
     parser.add_argument('--PXD', nargs='+', help='List of PXD identifiers to download (overrides other selection criteria)')
-    parser.add_argument('--use_aria2c', action='store_true', help='Use aria2c for multi-threaded downloads instead of wget')
+    downloader = parser.add_mutually_exclusive_group()
+    downloader.add_argument('--use_aria2c', action='store_true', help='Use aria2c for multi-threaded downloads instead of wget')
+    downloader.add_argument('--use_wget', action='store_true', help='Explicitly select the default wget downloader')
     parser.add_argument('--aria2c_threads', type=int, default=4, help='Number of threads for aria2c downloads (default: 4)')
     parser.add_argument('--max_raw_files', type=int, default=None, help='Maximum number of spectrum files (.RAW) to download per PXD (default: all files)')
     parser.add_argument('--globus', action='store_true', help='Transfer PRIDE RAW files with Globus instead of HTTPS/FTP')
@@ -1308,6 +1403,8 @@ def main():
     parser.add_argument('--assessor_threads', type=int, default=1, help='RunAssessor worker threads')
     parser.add_argument('--log_file', default=None, help='Path to JSONL file for pipeline event logging')
     args = parser.parse_args()
+    if args.use_wget and args.globus:
+        parser.error('--use_wget cannot be combined with --globus')
     if args.assessor_threads < 1:
         parser.error('--assessor_threads must be positive')
     print(f"\nStarting FetchPXD with arguments: {args}")

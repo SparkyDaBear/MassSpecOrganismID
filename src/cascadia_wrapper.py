@@ -9,6 +9,51 @@ import sys
 import shutil
 from pathlib import Path
 
+
+def align_tokenizer_vocabulary(tokenizer, expected_size):
+    if len(tokenizer) + 1 == expected_size:
+        return tokenizer
+
+    zero_mass = {"-[+0.000000]", "[+0.000000]-"}
+    tokens = [token for token in tokenizer.reverse_index[1:] if token not in zero_mass]
+    if len(tokens) + 1 != expected_size:
+        raise ValueError(
+            f"Cascadia tokenizer vocabulary ({len(tokenizer) + 1}) does not match "
+            f"checkpoint ({expected_size}), even without zero-mass terminal tokens"
+        )
+
+    tokenizer.index.clear()
+    tokenizer.index.update({token: i + 1 for i, token in enumerate(tokens)})
+    tokenizer.reverse_index = [None] + tokens
+    tokenizer.stop_int = tokenizer.index[tokenizer.stop_token]
+    original_split = tokenizer.split
+
+    def split(sequence):
+        return [token for token in original_split(sequence) if token not in zero_mass]
+
+    tokenizer.split = split
+    print(
+        f"[cascadia_wrapper] Removed zero-mass terminal tokens to match "
+        f"checkpoint vocabulary ({expected_size} including padding)",
+        file=sys.stderr,
+    )
+    return tokenizer
+
+
+def patch_cascadia_tokenizer(checkpoint_path):
+    import torch
+    from cascadia.depthcharge.tokenizers import PeptideTokenizer
+
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    expected_size = checkpoint["state_dict"]["decoder.aa_encoder.weight"].shape[0]
+    original = PeptideTokenizer.from_massivekb
+
+    def from_massivekb(*args, **kwargs):
+        return align_tokenizer_vocabulary(original(*args, **kwargs), expected_size)
+
+    PeptideTokenizer.from_massivekb = staticmethod(from_massivekb)
+
+
 # First, find and pre-populate the Unimod cache BEFORE cascadia imports pyteomics
 def setup_unimod_cache():
     """Set up local Unimod database in pyteomics cache location."""
@@ -99,6 +144,8 @@ if __name__ == '__main__':
     
     try:
         from cascadia.cascadia import main
+        if len(sys.argv) > 3 and sys.argv[1] == "sequence":
+            patch_cascadia_tokenizer(sys.argv[3])
         sys.exit(main())
     except ImportError as e:
         print(f"ERROR: Could not import cascadia: {e}", file=sys.stderr)

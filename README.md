@@ -21,7 +21,7 @@ The pipeline has two stages, run as two separate Python scripts:
 | `src/determine_acquisition_params.py` | Decides DIA vs DDA from RunAssessor/LLM/PRIDE evidence |
 | `src/PipelineLogger.py`, `src/pmc_client.py`, `src/cascadia_wrapper.py` | Shared helper modules |
 | `submodules/peptonizer2000/` | [Peptonizer2000](https://github.com/unipept/Peptonizer2000) Snakemake workflow (taxonomic inference) |
-| `submodules/runassessor/` | [RunAssessor](https://github.com/RunAssessor/RunAssessor) CLI used by `FetchPXD.py` |
+| `submodules/runassessor/` | Retained legacy RunAssessor checkout; `FetchPXD.py` uses the installed `runassessor==0.9.1` package |
 | `patches/peptonizer2000/pandas_compat.patch` | Small compatibility patch applied to the Peptonizer2000 submodule (see below) |
 | `assets/taxid_lists/AllPRIDEtaxids.csv` | Frequency-ranked taxid blocks queried by Peptonizer2000 |
 | `assets/taxonomy/{nodes.dmp,names.dmp}` | NCBI taxonomy dumps (species-level de-duplication) — **not in git**, fetched by `setup.sh` |
@@ -72,13 +72,16 @@ run it by hand.
 
 ## Cloning this repo
 
-Peptonizer2000 and RunAssessor are git submodules (external projects maintained upstream, not vendored copies),
-so clone recursively:
+Peptonizer2000 and the legacy RunAssessor checkout are git submodules (external
+projects maintained upstream, not vendored copies), so clone recursively.
+Active assessment uses `python -m runassessor.runassessor` from the
+`runassessor==0.9.1` package in `meti_env`:
 
 ```bash
 git clone --recurse-submodules <this-repo-url>
 # or, if already cloned:
 git submodule update --init --recursive
+python -m pip install runassessor==0.9.1
 ```
 
 Peptonizer2000's Python package needs one small, tracked compatibility patch (two files, fixing a pandas
@@ -185,6 +188,16 @@ These are clones (`conda create --clone`) of previously-working copies, migrated
 avoid the `/storage/work/ims86` quota issue above (which had also broken an earlier `casanovo_env` copy there,
 e.g. missing Pillow and unable to reinstall it).
 
+### Cascadia checkpoint vocabulary compatibility
+
+For DIA inference, `src/cascadia_wrapper.py` checks the checkpoint vocabulary
+size and removes the two zero-mass terminal tokens introduced by newer parsing
+dependencies only when this exactly reconciles the tokenizer with the checkpoint.
+Those tokens are also omitted when encoding sequence annotations.
+Already matching vocabularies are unchanged; other mismatches fail explicitly.
+This keeps the existing Cascadia model and execution path. It does not change
+Casanovo or DDA processing.
+
 ### Known issue: `GLIBCXX` version errors when calling casanovo/cascadia directly
 
 If you invoke `casanovo` or `cascadia` directly from their env's `bin/` (e.g. for a manual smoke test) on an
@@ -212,6 +225,9 @@ conda run -p /path/to/envs/meti_env --no-capture-output python src/FetchPXD.py \
 
 This downloads the PXD's `.raw` files, converts them to `.mzML`, runs RunAssessor, and writes
 `<central_mzml_dir>/PXD000000/detected_params.json` recording the DDA/DIA call.
+PRIDE project and file-list requests retry up to twice for connection errors,
+timeouts, and HTTP 429/500/502/503/504 responses; retries are logged and a
+failure after the last attempt remains fatal.
 
 #### `FetchPXD.py` flags
 
@@ -221,6 +237,7 @@ This downloads the PXD's `.raw` files, converts them to `.mzML`, runs RunAssesso
 | `--central_mzml_dir <path>` | current directory | Root directory where a `<PXD>/` subfolder (raw/mzML/metadata) is created and persisted. Checked on every rerun to decide what still needs fetching. |
 | `--download_dir <path>` | `data/PRIDE_downloads` | Deprecated alias for `--central_mzml_dir`; ignored if `--central_mzml_dir` is also given. |
 | `--use_aria2c` | off (uses `wget`) | Use `aria2c` (multi-threaded) instead of `wget` for HTTPS/FTP downloads. Needs `aria2c` on PATH (provided by `meti_env`). |
+| `--use_wget` | off (wget is already the standalone default) | Explicitly select wget. Cannot be combined with `--use_aria2c` or `--globus` in the standalone downloader. Both clients allow up to six wrapper attempts per URL and ten tries per client invocation; retryable errors differ by client. |
 | `--aria2c_threads <N>` | `4` | Threads per file when `--use_aria2c` is set. |
 | `--max_raw_files <N>` | all files | Cap on how many `.raw` files to download/convert for this PXD. Handy for a quick smoke test on a large dataset. |
 | `--globus` | off | Transfer `.raw` files via Globus instead of HTTPS/FTP/aria2c. |
@@ -351,14 +368,32 @@ For each processed mzML file, under `{CasanovoSequence,CascadiaSequence}/<PXD>_<
 | `Peptonizer2000_data/<...>_filtered<N>pct_slim/` | Peptonizer2000's working directory for this file — see table below. |
 | `Peptonizer2000_logs/<...>_filtered<N>pct_slim/` | Peptonizer2000's own log output (e.g. `get_taxonomy_from_unipept.log`). |
 
-Inside each `Peptonizer2000_data/<...>_filtered<N>pct_slim/` (one of these exists per **attempted** taxid block,
-but only the winning block's directory is kept — see `peptonizer_iteration_manifest.json`):
+Inside each `Peptonizer2000_data/<...>_filtered<N>pct_slim/`:
+
+Every tested block is retained under `blocks/block_NNNN/data/` and
+`blocks/block_NNNN/logs/`, including its full taxid-score CSV, grid-search
+outputs, configuration and diagnostics. Inspect
+`blocks/block_0001/data/peptonizer_result.csv` to find taxid 9606's score in
+block 1. Taxids absent from a result table have no reported prediction; they
+must not be interpreted as probability zero.
+
+The manifest is atomically saved before and after each block, so completed
+block results remain inspectable during execution or after cancellation.
+Attempt statuses distinguish `running`, `completed`, `no_result`, and `failed`;
+errors are recorded and re-raised. Abrupt termination can leave the active
+attempt marked `running`. Paths in the manifest are relative to its directory.
+The first score strictly above the threshold still stops iteration; untested
+blocks are not run merely to collect history. Only that selected block is
+promoted to the canonical top-level result used downstream. If no block passes,
+there is no canonical result, but all tested blocks and the manifest remain.
+Retaining full block outputs increases disk usage. Forced reruns replace this
+per-file history; use a different output directory to preserve an earlier run.
 
 | File | Description |
 |---|---|
 | `peptonizer_result.csv` | **The final answer.** Columns: `taxon_name,taxon_id,score`, one row per candidate taxon, ascending by score — the last row is the top prediction. |
 | `peptonizer_result.png` | Bar chart of the top-scoring taxa, rendered from `peptonizer_result.csv`. |
-| `peptonizer_iteration_manifest.json` | **The most useful file for understanding what happened.** Records every taxid block attempted, in frequency order, each block's best taxid/score, and which block (if any) passed `--peptonizer_score_threshold` (`passed_threshold`, `selected_block`, `selected_taxid`, `selected_score`, full `attempts` list). |
+| `peptonizer_iteration_manifest.json` | Records total blocks, overall status, every attempted block's status, tested taxids, best taxid/score, retained result/log paths, errors, and selected block. Written incrementally; full taxid predictions are in each block's CSV, not just its maximum. |
 | `<...>_config.yaml` | The generated Peptonizer2000 Snakemake config for the winning block (taxon query list, grid-search ranges, etc.). |
 | `peptide_taxa.json` | Raw Unipept peptide→taxon mapping results. |
 | `taxa_weights_dataframe.csv`, `clustered_taxa_weights_dataframe.csv` | Per-taxon peptide-count weights, before and after clustering taxa by peptidome similarity. |

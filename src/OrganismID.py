@@ -527,6 +527,14 @@ def count_unique_llm_taxids(llm_results_path):
 ###############################################
 
 ###############################################
+def selected_peptonizer_results(output_dir):
+    """Find canonical predictions, excluding retained block diagnostics."""
+    return sorted(
+        path for path in Path(output_dir).glob("**/Peptonizer2000_data/*/peptonizer_result.csv")
+        if path.is_file() and path.stat().st_size > 0
+    )
+
+
 def broadcast_organism_results(output_dir, representative_mzml, all_mzml_files, pxd_name, denovo_threshold_pct, *, use_cascadia=False):
     """Copy the representative file's peptonizer_result.csv into the expected output
     directory for every other mzML file in the PXD so that determine_taxids.py can
@@ -537,7 +545,7 @@ def broadcast_organism_results(output_dir, representative_mzml, all_mzml_files, 
     rep_out_root = f"{pxd_name}_{rep_base}"
     rep_dir = os.path.join(output_dir, seq_type, rep_out_root)
 
-    rep_results = list(Path(rep_dir).rglob("peptonizer_result.csv"))
+    rep_results = selected_peptonizer_results(rep_dir)
     if not rep_results:
         print(f"WARNING: No peptonizer_result.csv found under {rep_dir}; cannot broadcast to other files.")
         return
@@ -558,6 +566,9 @@ def broadcast_organism_results(output_dir, representative_mzml, all_mzml_files, 
             shutil.copy2(str(rep_csv), dest_csv)
             if rep_manifest.exists():
                 shutil.copy2(str(rep_manifest), os.path.join(data_dir, rep_manifest.name))
+                if (rep_csv.parent / 'blocks').is_dir():
+                    shutil.copytree(rep_csv.parent / 'blocks', os.path.join(data_dir, 'blocks'),
+                                    dirs_exist_ok=True)
             print(f"  → Broadcast to: {dest_csv}")
         else:
             print(f"  → Already exists, skipping: {dest_csv}")
@@ -666,8 +677,25 @@ def run_peptonizer_attempt(input_file, data_dir, log_dir, config_path, taxid_lis
     return outfile
 
 
+def write_iteration_manifest(path, manifest):
+    """Atomically checkpoint block progress without exposing partial JSON."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=os.path.dirname(path),
+                                         prefix='.iteration_', suffix='.tmp', delete=False) as handle:
+            temporary = handle.name
+            json.dump(manifest, handle, indent=2)
+            handle.write('\n')
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def generate_snakemake_commands(filtered_files, taxid_blocks, pride_taxids, score_threshold=0.8, min_peptides=100, *, conda_exe=None, snakemake_env_path=None, peptonizer_container=None, peptonizer_home, cores=10, force=False):
-    """Run Peptonizer block-by-block and publish only the first passing result."""
+    """Retain every tested block, selecting only the first passing result."""
     peptonizer_result_files = []
 
     for file in filtered_files:
@@ -702,16 +730,40 @@ def generate_snakemake_commands(filtered_files, taxid_blocks, pride_taxids, scor
         os.makedirs(canonical_data_dir, exist_ok=True)
         attempts = []
         selected = None
+        manifest = {
+            'strategy': 'frequency_ranked_taxid_blocks',
+            'score_threshold': float(score_threshold),
+            'comparison': 'strictly_greater_than',
+            'pride_taxids': pride_taxids,
+            'passed_threshold': False,
+            'selected_block': None,
+            'selected_taxid': None,
+            'selected_score': None,
+            'total_blocks': len(taxid_blocks),
+            'status': 'running',
+            'attempts': attempts,
+        }
+        write_iteration_manifest(manifest_path, manifest)
 
         for block_number, block_taxids in taxid_blocks:
             query_taxids = list(dict.fromkeys([*block_taxids, *pride_taxids]))
-            attempt_root = tempfile.mkdtemp(
-                prefix=f"peptonizer_{basename}_block_{block_number:04d}_",
-                dir=os.getcwd(),
-            )
+            attempt_root = os.path.join(canonical_data_dir, 'blocks', f'block_{block_number:04d}')
             attempt_data_dir = os.path.join(attempt_root, "data")
             attempt_log_dir = os.path.join(attempt_root, "logs")
             attempt_config = os.path.join(attempt_data_dir, f"{basename}_config.yaml")
+            attempt = {
+                'block': block_number,
+                'taxids_tested': query_taxids,
+                'best_taxid': None,
+                'maximum_score': None,
+                'passed_threshold': False,
+                'status': 'running',
+                'result_file': None,
+                'data_dir': os.path.relpath(attempt_data_dir, canonical_data_dir),
+                'log_dir': os.path.relpath(attempt_log_dir, canonical_data_dir),
+            }
+            attempts.append(attempt)
+            write_iteration_manifest(manifest_path, manifest)
             print(
                 f"Peptonizer2000 block {block_number}: testing {len(query_taxids)} taxids "
                 f"({len(pride_taxids)} PRIDE taxids considered)"
@@ -729,38 +781,37 @@ def generate_snakemake_commands(filtered_files, taxid_blocks, pride_taxids, scor
                 best_taxid = best_score = None
                 passed = False
                 if attempt_outfile:
+                    attempt['result_file'] = os.path.relpath(attempt_outfile, canonical_data_dir)
                     best_taxid, best_score, passed = evaluate_peptonizer_result(
                         attempt_outfile, score_threshold
                     )
-                attempts.append({
-                    'block': block_number,
-                    'taxids_tested': query_taxids,
-                    'best_taxid': best_taxid,
-                    'maximum_score': best_score,
+                attempt.update({
+                    'best_taxid': best_taxid, 'maximum_score': best_score,
                     'passed_threshold': passed,
+                    'status': 'completed' if attempt_outfile else 'no_result',
+                    'result_file': os.path.relpath(attempt_outfile, canonical_data_dir) if attempt_outfile else None,
                 })
                 if passed:
                     shutil.copytree(attempt_data_dir, canonical_data_dir, dirs_exist_ok=True)
                     shutil.copytree(attempt_log_dir, canonical_log_dir, dirs_exist_ok=True)
                     selected = attempts[-1]
                     break
+            except Exception as error:
+                attempt['status'] = 'failed'
+                attempt['error'] = f'{type(error).__name__}: {error}'
+                manifest['status'] = 'failed'
+                raise
             finally:
-                shutil.rmtree(attempt_root, ignore_errors=True)
+                write_iteration_manifest(manifest_path, manifest)
 
-        manifest = {
-            'strategy': 'frequency_ranked_taxid_blocks',
-            'score_threshold': float(score_threshold),
-            'comparison': 'strictly_greater_than',
-            'pride_taxids': pride_taxids,
+        manifest.update({
             'passed_threshold': selected is not None,
             'selected_block': selected['block'] if selected else None,
             'selected_taxid': selected['best_taxid'] if selected else None,
             'selected_score': selected['maximum_score'] if selected else None,
-            'attempts': attempts,
-        }
-        with open(manifest_path, 'w') as handle:
-            json.dump(manifest, handle, indent=2)
-            handle.write("\n")
+            'status': 'completed',
+        })
+        write_iteration_manifest(manifest_path, manifest)
 
         if selected:
             canonical_config = os.path.join(canonical_data_dir, f"{basename}_config.yaml")
@@ -1428,10 +1479,7 @@ def main():
         shutil.copytree(cached_organism_results, args.output_dir)
         print(f"✓ Copied cached results to {args.output_dir}")
 
-        cached_results = sorted(
-            str(path) for path in Path(args.output_dir).rglob("peptonizer_result.csv")
-            if path.is_file() and path.stat().st_size > 0
-        )
+        cached_results = [str(path) for path in selected_peptonizer_results(args.output_dir)]
         write_organism_status(
             args.status_file,
             pxd=pxd,
@@ -1616,10 +1664,7 @@ def main():
             use_cascadia=use_cascadia,
         )
 
-    usable_results = sorted(
-        str(path) for path in Path(args.output_dir).rglob("peptonizer_result.csv")
-        if path.is_file() and path.stat().st_size > 0
-    )
+    usable_results = [str(path) for path in selected_peptonizer_results(args.output_dir)]
     if usable_results:
         status = "usable_results"
         reason = "peptonizer_results_created"
