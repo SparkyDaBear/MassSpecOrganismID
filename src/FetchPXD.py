@@ -104,6 +104,53 @@ def fetch_pride_project_and_files(pxd: str, page_size: int = 200, timeout: int =
 ###################################################################################################################################################
 
 ###################################################################################################################################################
+def load_pride_cache_entries(cache_path: str, wanted_accessions: "set[str]",
+                              max_object_bytes: int = 200 * 1024 * 1024) -> Dict[str, Dict[str, Any]]:
+    """
+    Single-pass scan of a bulk PRIDE 'projects/all' snapshot (e.g.
+    pride_survey/pride_cache: {"response": [ {accession, ..., "files": [...]},
+    ... ]}) that extracts only the project objects whose accession is in
+    wanted_accessions, without json-loading the whole (multi-GB) file.
+
+    Returns {accession: {"project": {...}, "files": [...]}} in the same shape
+    as fetch_pride_project_and_files(), so callers can use either source
+    interchangeably.
+    """
+    remaining = set(wanted_accessions)
+    results: Dict[str, Dict[str, Any]] = {}
+    if not remaining:
+        return results
+
+    with open(cache_path, "rb") as f:
+        buf = f.read()
+
+    marker = b'"accession": "PXD'
+    decoder = json.JSONDecoder()
+    pos = 0
+    while remaining:
+        idx = buf.find(marker, pos)
+        if idx == -1:
+            break
+        val_start = idx + len('"accession": "')
+        val_end = buf.find(b'"', val_start)
+        if val_end == -1:
+            break
+        accession = buf[val_start:val_end].decode("ascii", errors="ignore")
+        pos = val_end
+        if accession in remaining:
+            obj_start = buf.rfind(b"{", max(0, idx - 64), idx)
+            if obj_start != -1:
+                chunk = buf[obj_start: obj_start + max_object_bytes].decode("utf-8", errors="strict")
+                try:
+                    obj, _ = decoder.raw_decode(chunk)
+                except ValueError:
+                    obj = None
+                if obj is not None:
+                    files = obj.pop("files", [])
+                    results[accession] = {"project": obj, "files": files}
+                    remaining.discard(accession)
+    return results
+###################################################################################################################################################
 DOWNLOAD_ATTEMPTS_PER_URL = 6
 DOWNLOAD_CLIENT_MAX_TRIES = 10
 
@@ -1012,6 +1059,7 @@ def processes_pxds(
     globus_source_collection: str = PRIDE_GLOBUS_COLLECTION,
     globus_destination_collection: Optional[str] = None,
     globus_destination_base: Optional[str] = None,
+    pride_cache_entries: Optional[Dict[str, Dict[str, Any]]] = None,
 ):
     for pxd in pxd_list:
         print(f"\nProcessing PXD: {pxd}")
@@ -1026,12 +1074,27 @@ def processes_pxds(
         pxd_dir = os.path.join(download_dir, pxd)
         os.makedirs(pxd_dir, exist_ok=True)
 
-        pride_data = fetch_pride_project_and_files(pxd)
+        metadata_file = os.path.join(pxd_dir, f"{pxd}_PRIDEmetadata.json")
+        try:
+            pride_data = fetch_pride_project_and_files(pxd)
+        except (requests.exceptions.RequestException, RuntimeError) as e:
+            if os.path.exists(metadata_file):
+                print(f"WARNING: Live PRIDE API call failed for {pxd} ({e}); falling back to cached {metadata_file}")
+                if logger:
+                    logger.process_error("fetch", f"PRIDE API fetch failed, using cached metadata: {e}", is_fatal=False, details={"pxd": pxd})
+                with open(metadata_file) as mf:
+                    pride_data = json.load(mf)
+            elif pride_cache_entries and pxd in pride_cache_entries:
+                print(f"WARNING: Live PRIDE API call failed for {pxd} ({e}); falling back to bulk pride_survey/pride_cache snapshot (no per-PXD cache yet)")
+                if logger:
+                    logger.process_error("fetch", f"PRIDE API fetch failed, using pride_cache snapshot: {e}", is_fatal=False, details={"pxd": pxd})
+                pride_data = pride_cache_entries[pxd]
+            else:
+                raise
         project_info = pride_data['project']
         files_info = pride_data['files']
 
-        # Save project metadata
-        metadata_file = os.path.join(pxd_dir, f"{pxd}_PRIDEmetadata.json")
+        # Save project metadata (no-op when loaded from the cache fallback above)
         with open(metadata_file, 'w') as mf:
             json.dump(pride_data, mf, indent=2)
         print(f"Saved project metadata to {metadata_file}")
@@ -1402,6 +1465,7 @@ def main():
     parser.add_argument('--force_run_assessor', action='store_true', help='Recompute RunAssessor even when its output exists')
     parser.add_argument('--assessor_threads', type=int, default=1, help='RunAssessor worker threads')
     parser.add_argument('--log_file', default=None, help='Path to JSONL file for pipeline event logging')
+    parser.add_argument('--pride_cache', default=None, help='Path to a bulk PRIDE projects/all snapshot (e.g. pride_survey/pride_cache) to use as a last-resort fallback when the live API fails and no per-PXD metadata cache exists yet')
     args = parser.parse_args()
     if args.use_wget and args.globus:
         parser.error('--use_wget cannot be combined with --globus')
@@ -1433,6 +1497,11 @@ def main():
             logger.process_error("fetch", "No PXD identifiers provided")
         return
     print(f"Processing PXDs: {pxd_list}")
+    pride_cache_entries = None
+    if args.pride_cache:
+        print(f"Scanning pride_cache snapshot for {len(pxd_list)} PXD(s): {args.pride_cache}")
+        pride_cache_entries = load_pride_cache_entries(args.pride_cache, set(pxd_list))
+        print(f"Found {len(pride_cache_entries)}/{len(pxd_list)} PXD(s) in pride_cache snapshot")
     processes_pxds(
         pxd_list,
         download_dir,
@@ -1447,6 +1516,7 @@ def main():
         globus_source_collection=args.globus_source_collection,
         globus_destination_collection=args.globus_destination_collection,
         globus_destination_base=args.globus_destination_base,
+        pride_cache_entries=pride_cache_entries,
     )
     
 ###################################################################################################################################################
