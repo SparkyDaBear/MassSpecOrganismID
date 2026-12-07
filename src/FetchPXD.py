@@ -404,6 +404,22 @@ def pride_ftp_url_to_globus_path(ftp_url: str) -> str:
     return "/pride-archive/" + unquote(parsed.path[len(prefix):])
 
 
+class GlobusTransferError(RuntimeError):
+    """A transfer or collection-access failure that must stop a bulk batch."""
+
+
+def _globus_json(command: List[str]) -> dict:
+    try:
+        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=120)
+    except subprocess.CalledProcessError as exc:
+        raise GlobusTransferError(
+            f"Globus command failed: {exc.stderr or exc.stdout or str(exc)}"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise GlobusTransferError(f"Globus command timed out: {command}") from exc
+    return json.loads(result.stdout)
+
+
 def transfer_files_via_globus(
     pxd: str,
     selected_files: List[Dict[str, str]],
@@ -411,6 +427,7 @@ def transfer_files_via_globus(
     source_collection: str,
     destination_collection: Optional[str],
     destination_base: Optional[str],
+    skip_source_errors: bool = False,
 ) -> str:
     globus_executable = shutil.which("globus")
     if not globus_executable:
@@ -442,7 +459,11 @@ def transfer_files_via_globus(
         batch_path = batch_file.name
 
     try:
-        submit = subprocess.run(
+        _globus_json([
+            globus_executable, "ls", f"{destination_collection}:{destination_root}/",
+            "--format", "json",
+        ])
+        submit = _globus_json(
             [
                 globus_executable,
                 "transfer",
@@ -453,31 +474,45 @@ def transfer_files_via_globus(
                 "--sync-level",
                 "checksum",
                 "--verify-checksum",
+                *(["--skip-source-errors"] if skip_source_errors else []),
                 "--label",
                 f"HAMLET fetch {pxd}",
                 "--format",
                 "json",
             ],
-            check=True,
-            capture_output=True,
-            text=True,
         )
-        task_id = json.loads(submit.stdout)["task_id"]
-        print(f"Submitted Globus task {task_id} for {len(selected_files)} RAW file(s)")
+        task_id = submit["task_id"]
+        print(f"Submitted Globus task {task_id} for {len(selected_files)} RAW file(s)", flush=True)
 
-        wait_result = subprocess.run([globus_executable, "task", "wait", task_id])
-        task_result = subprocess.run(
-            [globus_executable, "task", "show", task_id, "--format", "json"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        task_data = json.loads(task_result.stdout)
+        try:
+            while True:
+                task_data = _globus_json(
+                    [globus_executable, "task", "show", task_id, "--format", "json"]
+                )
+                if task_data.get("status") != "ACTIVE":
+                    break
+                _globus_json([
+                    globus_executable, "ls", f"{destination_collection}:{destination_root}/",
+                    "--format", "json",
+                ])
+                time.sleep(60)
+        except GlobusTransferError:
+            try:
+                cancel = subprocess.run(
+                    [globus_executable, "task", "cancel", task_id],
+                    capture_output=True, text=True, timeout=120,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"ERROR: Cancellation timed out for Globus task {task_id}", file=sys.stderr)
+            else:
+                if cancel.returncode:
+                    print(f"ERROR: Could not cancel Globus task {task_id}: {cancel.stderr}", file=sys.stderr)
+            raise
         with open(os.path.join(pxd_dir, "globus_transfer.json"), "w", encoding="utf-8") as task_file:
             json.dump(task_data, task_file, indent=2)
 
-        if wait_result.returncode != 0 or task_data.get("status") != "SUCCEEDED":
-            raise RuntimeError(
+        if task_data.get("status") != "SUCCEEDED":
+            raise GlobusTransferError(
                 f"Globus task {task_id} ended with status {task_data.get('status')}: "
                 f"{task_data.get('fatal_error') or task_data.get('nice_status_details') or 'unknown error'}"
             )
@@ -488,7 +523,11 @@ def transfer_files_via_globus(
             if not os.path.isfile(os.path.join(pxd_dir, item["file_name"]))
         ]
         if missing:
-            raise RuntimeError(f"Globus task succeeded but destination files are missing: {', '.join(missing)}")
+            if not skip_source_errors:
+                raise RuntimeError(f"Globus task succeeded but destination files are missing: {', '.join(missing)}")
+            print(f"WARNING: Globus skipped source files for {pxd}: {', '.join(missing)}", flush=True)
+            with open(os.path.join(pxd_dir, "globus_missing_files.json"), "w", encoding="utf-8") as handle:
+                json.dump({"task_id": task_id, "missing_files": missing}, handle, indent=2)
         return task_id
     finally:
         os.unlink(batch_path)

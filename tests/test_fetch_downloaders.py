@@ -1,4 +1,5 @@
 import subprocess
+import json
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -47,3 +48,55 @@ def test_cli_rejects_conflicting_downloader(monkeypatch, conflict):
     with pytest.raises(SystemExit) as exc:
         fetch.main()
     assert exc.value.code == 2
+
+
+def test_globus_skips_missing_sources(tmp_path):
+    records = [
+        {"file_name": "present.raw", "ftp_url": "ftp://ftp.pride.ebi.ac.uk/pride/data/archive/2024/01/PXD000001/present.raw"},
+        {"file_name": "missing.raw", "ftp_url": "ftp://ftp.pride.ebi.ac.uk/pride/data/archive/2024/01/PXD000001/missing.raw"},
+    ]
+    (tmp_path / "present.raw").write_bytes(b"raw")
+    responses = [
+        subprocess.CompletedProcess([], 0, stdout="{}"),
+        subprocess.CompletedProcess([], 0, stdout='{"task_id":"task-1"}'),
+        subprocess.CompletedProcess([], 0, stdout='{"status":"SUCCEEDED"}'),
+    ]
+    with patch.object(fetch.shutil, "which", return_value="globus"), patch.object(
+        fetch.subprocess, "run", side_effect=responses
+    ) as run:
+        fetch.transfer_files_via_globus(
+            "PXD000001", records, str(tmp_path), "source", "destination",
+            str(tmp_path.parent), skip_source_errors=True,
+        )
+    assert "--skip-source-errors" in run.call_args_list[1].args[0]
+    assert json.loads((tmp_path / "globus_missing_files.json").read_text())["missing_files"] == ["missing.raw"]
+
+
+def test_globus_authentication_failure_cancels_waiting_task(tmp_path):
+    responses = [
+        subprocess.CompletedProcess([], 0, stdout="{}"),
+        subprocess.CompletedProcess([], 0, stdout='{"task_id":"task-1"}'),
+        subprocess.CompletedProcess([], 0, stdout='{"status":"ACTIVE"}'),
+        subprocess.CalledProcessError(1, "globus", stderr="Session reauthentication required"),
+        subprocess.CompletedProcess([], 0, stdout=""),
+    ]
+    with patch.object(fetch.shutil, "which", return_value="globus"), patch.object(
+        fetch.subprocess, "run", side_effect=responses
+    ) as run:
+        with pytest.raises(fetch.GlobusTransferError, match="Session reauthentication required"):
+            fetch.transfer_files_via_globus(
+                "PXD000001", [], str(tmp_path), "source", "destination", str(tmp_path.parent)
+            )
+    assert run.call_args.args[0] == ["globus", "task", "cancel", "task-1"]
+
+
+def test_globus_authentication_failure_prevents_submission(tmp_path):
+    failure = subprocess.CalledProcessError(1, "globus", stderr="Login Failed")
+    with patch.object(fetch.shutil, "which", return_value="globus"), patch.object(
+        fetch.subprocess, "run", side_effect=failure
+    ) as run:
+        with pytest.raises(fetch.GlobusTransferError, match="Login Failed"):
+            fetch.transfer_files_via_globus(
+                "PXD000001", [], str(tmp_path), "source", "destination", str(tmp_path.parent)
+            )
+    assert run.call_count == 1
